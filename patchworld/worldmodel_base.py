@@ -189,6 +189,43 @@ class WebshopState:
     goal_completed: bool = False
 
 
+@dataclass(frozen=True)
+class AlfworldState:
+    location: str = ""
+    inventory: Tuple[str, ...] = ()
+    receptacles: Tuple[str, ...] = ()
+    visible_objects: Tuple[str, ...] = ()
+    receptacle_states: Tuple[Tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class BabyAIState:
+    mission: str = ""
+    direction: str = ""
+    carrying: str = ""
+    visible_entities: Tuple[str, ...] = ()
+    front_blocked: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class SciworldState:
+    location: str = ""
+    inventory: Tuple[str, ...] = ()
+    visible_objects: Tuple[str, ...] = ()
+    substance_states: Tuple[Tuple[str, str], ...] = ()
+    goal_completed: bool = False
+
+
+@dataclass(frozen=True)
+class BalrogState:
+    game: str = ""
+    player_pos: Optional[Tuple[int, int]] = None
+    inventory_or_stats: Tuple[Tuple[str, Any], ...] = ()
+    active_rules_or_board: Tuple[str, ...] = ()
+    achievements: Tuple[str, ...] = ()
+    score_or_step: Optional[float] = None
+
+
 def _normalize_wordle_guess(value: Any) -> Optional[str]:
     if not isinstance(value, str):
         return None
@@ -435,6 +472,167 @@ def coerce_webshop_state(value: Any) -> Optional[WebshopState]:
     )
 
 
+def _norm_str_tuple(raw: Any) -> Tuple[str, ...]:
+    if isinstance(raw, dict):
+        items = [f"{str(k).strip().lower()}:{str(v).strip().lower()}" for k, v in raw.items()]
+        return tuple(sorted(x for x in items if x and x != ":"))
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        items = [" ".join(str(x).strip().lower().split()) for x in raw if str(x).strip()]
+        return tuple(sorted(set(items)))
+    if isinstance(raw, str) and raw.strip():
+        return (" ".join(raw.strip().lower().split()),)
+    return ()
+
+
+def coerce_alfworld_state(value: Any) -> Optional[AlfworldState]:
+    if isinstance(value, AlfworldState):
+        return value
+    if isinstance(value, GraphState):
+        value = value.metadata
+    if not isinstance(value, dict):
+        return None
+    loc = str(value.get("location") or value.get("current_location") or value.get("room") or "").strip().lower()
+    inv = _norm_str_tuple(value.get("inventory") or value.get("carrying") or ())
+    recs = _norm_str_tuple(value.get("receptacles") or ())
+    objs = _norm_str_tuple(value.get("objects") or value.get("visible_objects") or ())
+    rec_states_raw = value.get("receptacle_states") or value.get("container_states") or {}
+    rec_states: Tuple[Tuple[str, str], ...] = ()
+    if isinstance(rec_states_raw, dict):
+        rec_states = tuple(
+            sorted(
+                (str(k).strip().lower(), str(v).strip().lower())
+                for k, v in rec_states_raw.items()
+                if str(k).strip() and str(v).strip()
+            )
+        )
+    if not any((loc, inv, recs, objs, rec_states)):
+        return None
+    return AlfworldState(
+        location=loc,
+        inventory=inv,
+        receptacles=recs,
+        visible_objects=objs,
+        receptacle_states=rec_states,
+    )
+
+
+def coerce_babyai_state(value: Any) -> Optional[BabyAIState]:
+    if isinstance(value, BabyAIState):
+        return value
+    if isinstance(value, GraphState):
+        value = value.metadata
+    if not isinstance(value, dict):
+        return None
+    mission = str(value.get("mission") or value.get("goal") or "").strip().lower()
+    direction = str(value.get("direction") or value.get("orientation") or value.get("facing") or "").strip().lower()
+    carrying_raw = value.get("carrying") or value.get("inventory") or ""
+    if isinstance(carrying_raw, (list, tuple, set, frozenset)):
+        carrying = ", ".join(sorted(str(x).strip().lower() for x in carrying_raw if str(x).strip()))
+    else:
+        carrying = str(carrying_raw).strip().lower()
+    vis = _norm_str_tuple(value.get("visible_entities") or value.get("objects") or value.get("entities") or ())
+    fb = value.get("front_blocked")
+    front_blocked = bool(fb) if isinstance(fb, bool) else None
+    if not any((mission, direction, carrying, vis, front_blocked is not None)):
+        return None
+    return BabyAIState(
+        mission=mission,
+        direction=direction,
+        carrying=carrying,
+        visible_entities=vis,
+        front_blocked=front_blocked,
+    )
+
+
+def coerce_sciworld_state(value: Any) -> Optional[SciworldState]:
+    if isinstance(value, SciworldState):
+        return value
+    if isinstance(value, GraphState):
+        value = value.metadata
+    if not isinstance(value, dict):
+        return None
+    loc = str(value.get("location") or value.get("room") or value.get("current_room") or "").strip().lower()
+    inv = _norm_str_tuple(value.get("inventory") or ())
+    objs = _norm_str_tuple(value.get("objects") or value.get("visible_objects") or ())
+    sub_raw = value.get("substance_states") or value.get("object_states") or value.get("temperatures") or {}
+    sub_states: Tuple[Tuple[str, str], ...] = ()
+    if isinstance(sub_raw, dict):
+        sub_states = tuple(
+            sorted((str(k).strip().lower(), str(v).strip().lower()) for k, v in sub_raw.items() if str(k).strip())
+        )
+    goal_completed = bool(value.get("goal_completed") or value.get("done") or value.get("task_completed"))
+    if not any((loc, inv, objs, sub_states, goal_completed)):
+        return None
+    return SciworldState(
+        location=loc,
+        inventory=inv,
+        visible_objects=objs,
+        substance_states=sub_states,
+        goal_completed=goal_completed,
+    )
+
+
+def _coerce_coord(raw: Any) -> Optional[Tuple[int, int]]:
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            return (int(raw[0]), int(raw[1]))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(raw, dict) and ("x" in raw and "y" in raw):
+        try:
+            return (int(raw["x"]), int(raw["y"]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def coerce_balrog_state(value: Any, game_hint: str = "") -> Optional[BalrogState]:
+    if isinstance(value, BalrogState):
+        return value
+    if isinstance(value, GraphState):
+        value = value.metadata
+    if not isinstance(value, dict):
+        return None
+    game = str(value.get("game") or value.get("env") or game_hint or "").strip().lower()
+    pos = _coerce_coord(
+        value.get("player_pos") or value.get("agent_position") or value.get("position") or value.get("pos")
+    )
+    stats_raw = value.get("inventory") or value.get("stats") or value.get("status") or {}
+    inv_stats: Tuple[Tuple[str, Any], ...] = ()
+    if isinstance(stats_raw, dict):
+        inv_stats = tuple(sorted((str(k).strip().lower(), v) for k, v in stats_raw.items()))
+    elif isinstance(stats_raw, (list, tuple, set)):
+        inv_stats = tuple((x, 1) for x in _norm_str_tuple(stats_raw))
+    board_raw = (
+        value.get("active_rules")
+        or value.get("rules")
+        or value.get("board")
+        or value.get("grid")
+        or value.get("visible_tiles")
+        or value.get("objects")
+        or ()
+    )
+    if isinstance(board_raw, list) and board_raw and isinstance(board_raw[0], (list, tuple)):
+        rules_or_board = tuple(" ".join(str(cell) for cell in row) for row in board_raw)
+    else:
+        rules_or_board = _norm_str_tuple(board_raw)
+    ach = _norm_str_tuple(value.get("achievements") or value.get("unlocked") or ())
+    score_val = value.get("score") if value.get("score") is not None else value.get("max_tile")
+    score_num: Optional[float] = None
+    if isinstance(score_val, (int, float)):
+        score_num = float(score_val)
+    if not any((pos is not None, inv_stats, rules_or_board, ach, score_num is not None)):
+        return None
+    return BalrogState(
+        game=game,
+        player_pos=pos,
+        inventory_or_stats=inv_stats,
+        active_rules_or_board=rules_or_board,
+        achievements=ach,
+        score_or_step=score_num,
+    )
+
+
 class BaseWorldModel:
     """Interface that all generated world models must implement.
 
@@ -503,6 +701,71 @@ class BaseWorldModel:
           o_hat = readout_observation(belief)
         """
         raise NotImplementedError
+
+    # ------------------------------------------------------------------
+    # PatchWorld v2 planning & belief-residual extensions (with safe defaults)
+    # ------------------------------------------------------------------
+    def check_precondition(self, belief: Any, action: str) -> Tuple[bool, str]:
+        """Return `(is_executable, reason)` for `action` under current `belief`.
+
+        Subclasses should override this to reject actions whose preconditions
+        fail (e.g., unopened container, missing item/tool, blocked wall).
+        """
+        if not action or not str(action).strip():
+            return False, "empty_action"
+        return True, ""
+
+    def predict_signals(
+        self,
+        belief: Any,
+        action: str,
+        next_belief: Any = None,
+    ) -> Dict[str, float]:
+        """Predict auxiliary planning signals for `(belief, action -> next_belief)`.
+
+        Returns a dict with keys:
+          - `reward`: expected immediate scalar reward
+          - `done`: probability/indicator in [0, 1] of episode termination
+          - `goal_progress`: heuristic progress delta in [-1, 1]
+          - `epistemic_uncertainty`: [0, 1] indicator that outcome depends on unobserved hidden state
+        """
+        target = next_belief if next_belief is not None else belief
+        reward = 0.0
+        done = 0.0
+        goal_progress = 0.0
+        uncertainty = 0.0
+        if isinstance(target, GraphState):
+            target = target.metadata
+        if isinstance(target, dict):
+            if isinstance(target.get("predicted_reward"), (int, float)):
+                reward = float(target["predicted_reward"])
+            elif isinstance(target.get("reward"), (int, float)):
+                reward = float(target["reward"])
+            if target.get("done") or target.get("goal_completed") or target.get("terminated"):
+                done = 1.0
+            status = str(target.get("status") or target.get("terminal_status") or "").lower()
+            if status in {"win", "won", "success", "goal", "completed"}:
+                done = 1.0
+                reward = max(reward, 1.0)
+                goal_progress = max(goal_progress, 1.0)
+            elif status in {"lose", "lost", "dead", "failed"}:
+                done = 1.0
+            if isinstance(target.get("goal_progress"), (int, float)):
+                goal_progress = float(target["goal_progress"])
+            if isinstance(target.get("epistemic_uncertainty"), (int, float)):
+                uncertainty = min(1.0, max(0.0, float(target["epistemic_uncertainty"])))
+            elif target.get("unopened_containers") or target.get("unknown_objects"):
+                uncertainty = 0.35
+        return {
+            "reward": reward,
+            "done": done,
+            "goal_progress": goal_progress,
+            "epistemic_uncertainty": uncertainty,
+        }
+
+    def abstract_belief_key(self, belief: Any, action: str = "") -> str:
+        """Canonical structural signature `phi(belief, action)` for belief-residual indexing."""
+        return default_abstract_belief_key(belief, action)
 
     # Backward-compatible wrappers for downstream callers.
     def transition(self, belief: Any, action: str) -> Any:
@@ -616,12 +879,85 @@ def belief_diagnostics(belief: Any) -> Dict[str, Any]:
     return diagnostics
 
 
+def _canonicalize_entity_token(text: str) -> str:
+    """Replace concrete instance IDs (e.g. `mug 1`, `b07xyz1234`) with canonical placeholders."""
+    s = " ".join(str(text or "").strip().lower().split())
+    s = re.sub(r"\bb0[a-z0-9]{8}\b", "<asin>", s)
+    s = re.sub(r"\b(\d+)\b", "#", s)
+    return s
+
+
+def canonicalize_action_template(action: str) -> str:
+    """Map concrete action string to structural action template."""
+    a = " ".join(str(action or "").strip().lower().split())
+    if not a:
+        return ""
+    if a.startswith("search[") and a.endswith("]"):
+        return "search[<query>]"
+    if re.fullmatch(r"click\[b0[a-z0-9]{8}\]", a):
+        return "click[<asin>]"
+    return _canonicalize_entity_token(a)
+
+
+def default_abstract_belief_key(belief: Any, action: str = "") -> str:
+    """Extract a compact, instance-invariant structural summary of `belief` conditioned on `action`."""
+    act_tmpl = canonicalize_action_template(action)
+    if isinstance(belief, GraphState):
+        mapping: Any = belief.metadata
+    elif hasattr(belief, "__dict__") and not isinstance(belief, dict):
+        mapping = vars(belief)
+    else:
+        mapping = belief
+
+    if not isinstance(mapping, dict):
+        return f"type={type(belief).__name__}|act={act_tmpl}"
+
+    skip_keys = {
+        "message",
+        "last_obs",
+        "raw_obs",
+        "raw_observation",
+        "history",
+        "action_history",
+        "obs_history",
+        "possible_words",
+        "candidate_words",
+    }
+    parts: List[str] = []
+    for k in sorted(mapping.keys(), key=lambda x: str(x)):
+        ks = str(k)
+        if ks in skip_keys or ks.startswith("_"):
+            continue
+        v = mapping[k]
+        if v is None or v == "" or v == [] or v == {} or v == set():
+            continue
+        if isinstance(v, bool):
+            parts.append(f"{ks}={int(v)}")
+        elif isinstance(v, (int, float)):
+            parts.append(f"{ks}={v if abs(v) <= 4 else 'many'}")
+        elif isinstance(v, str):
+            if len(v) <= 64:
+                parts.append(f"{ks}={_canonicalize_entity_token(v)}")
+        elif isinstance(v, (list, tuple, set, frozenset)):
+            items = sorted({_canonicalize_entity_token(str(x)) for x in list(v)[:12] if str(x).strip()})
+            parts.append(f"{ks}=[{','.join(items[:6])}|n={len(v)}]")
+        elif isinstance(v, dict):
+            sub_items = sorted(
+                f"{_canonicalize_entity_token(str(sk))}:{_canonicalize_entity_token(str(sv))}"
+                for sk, sv in list(v.items())[:10]
+                if not isinstance(sv, (dict, list, set, tuple))
+            )
+            parts.append(f"{ks}={{{','.join(sub_items[:5])}|n={len(v)}}}")
+    sig = ";".join(parts[:10])
+    return f"{sig}||act={act_tmpl}"
+
+
 def belief_supports_latent_inference(belief: Any, env_name: str = "") -> bool:
     """Heuristic check for whether a belief carries hidden-state support."""
     diagnostics = belief_diagnostics(belief)
     if diagnostics["tracks_latent_state"]:
         return True
     env = (env_name or "").strip().lower()
-    if env == "maze":
+    if env in {"maze", "twenty_fourty_eight", "2048", "babaisyou", "baba_is_you"}:
         return True
     return False

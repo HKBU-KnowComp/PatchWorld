@@ -9,75 +9,59 @@ tags:
   - world-model
   - trajectories
   - agentgym
+  - balrog
   - patchworld
 size_categories:
   - 10K<n<100K
 ---
 
-# PatchWorld Trajectory Splits
+# PatchWorld Trajectory Splits & Experimental Records
 
-Trajectory data for reproducing PatchWorld paper experiments (RQ1/RQ2 offline induction and evaluation).
+Trajectory splits and experimental artifacts for reproducing the **PatchWorld** paper (offline world-model induction, RQ1/RQ2 fidelity & rollout evaluation, and RQ3 shared-instance online planning across 10 AgentGym and BALROG environments).
 
 **Code:** [HKBU-KnowComp/PatchWorld](https://github.com/HKBU-KnowComp/PatchWorld)
 
-These files are not hosted in the GitHub repository because of size limits. Download them from this Hugging Face dataset instead.
+## 1. Trajectory Splits (`artifacts/patchworld/splits_v2` & `artifacts/balrog/data_release`)
 
-## Contents
+Ten interactive text environments (7 AgentGym + 3 BALROG), isolated under strict four-way instance-disjoint splits (`train`, `val_repair`, `val_select`, `test`):
 
-Seven AgentGym environments, each with train/val/test JSONL splits:
+- **AgentGym (7):** `patchworld/splits_v2/{alfworld,babyai,maze,sciworld,textcraft,webshop,wordle}/{train,val_repair,val_select,test}.jsonl` + `task_manifest.json`
+- **Frozen Maze pool:** `patchworld/maze_frozen_pool/maze_frozen_pool_20261117_tasks.json`
+- **BALROG (3):** `balrog/data_release/{babaisai,babyai,crafter}/<env>_traj_{train,val_repair,val_select,test}.jsonl` + `task_manifest.json`
+- **Legacy v1 splits:** preserved verbatim under `legacy_v1/<env>/<env>_traj_{train,val,test}.jsonl`
 
-- `alfworld/`
-- `babyai/`
-- `maze/`
-- `sciworld/`
-- `textcraft/`
-- `webshop/`
-- `wordle/`
-
-Each directory contains:
-
-- `<env>_traj_train.jsonl`
-- `<env>_traj_val.jsonl`
-- `<env>_traj_test.jsonl`
-
-`manifest.json` lists file checksums and trajectory counts.
-
-## JSONL Schema
+### JSONL Schema
 
 Each line is one trajectory with:
 
 - `metadata`: `env`, `item_id`, `task_idx`, `rollout_index`, `split`, `success`, `total_reward`
 - `transitions`: list of `{observation, action, next_observation, reward, done}`
 
-## Download
-
-From the PatchWorld repo root:
+### Download Trajectories
 
 ```bash
 bash scripts/download_data.sh
 ```
 
-Or with the Hugging Face CLI directly:
+Or via the Hugging Face CLI (skips `legacy_v1/` by default):
 
 ```bash
-hf download HKBU-KnowComp/patchworld-trajectories \
+huggingface-cli download HKBU-KnowComp/patchworld-trajectories \
   --repo-type dataset \
-  --local-dir artifacts/patchworld/data_release \
+  --local-dir artifacts \
+  --exclude "legacy_v1/*" \
   --exclude "*.tar.gz"
 ```
 
-Override the destination:
+## 2. Experimental Records Bundle (Maintainer Upload)
+
+Maintainers publishing a staged experimental-records bundle (e.g., containing `manifest.json` SHA256 checksums and per-environment reports) to a separate Hugging Face Dataset repository can use `scripts/upload_data.sh`:
 
 ```bash
-OUTPUT_DIR=/path/to/data bash scripts/download_data.sh
+HF_TOKEN=... \
+  HF_REPO=HKBU-KnowComp/patchworld-experiments \
+  SOURCE_DIR=/path/to/staged_experiment_records \
+  DATASET_README=/path/to/staged_experiment_records/README.md \
+  COMMIT_MESSAGE="Upload PatchWorld 10-env experimental records" \
+  bash scripts/upload_data.sh
 ```
-
-## Usage
-
-After download, run experiments with:
-
-```bash
-DATA_ROOT=artifacts/patchworld/data_release bash scripts/run_rq1.sh
-```
-
-See the [PatchWorld README](https://github.com/HKBU-KnowComp/PatchWorld) and `EXPERIMENTS.md` for full instructions.

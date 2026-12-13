@@ -22,6 +22,9 @@ def _transition_key(observation: str, action: str) -> Tuple[str, str]:
     return (_normalize_text(observation), _normalize_text(action))
 
 
+transition_key = _transition_key
+
+
 def _split_webshop_sections(observation: str) -> List[str]:
     return [part.strip() for part in str(observation or "").split("[SEP]") if part.strip()]
 
@@ -170,12 +173,37 @@ def _webshop_heuristic_next_observation(observation: str, action: str) -> Option
     return None
 
 
+class _ResidualStateEnvelope:
+    """Lightweight non-aliasing envelope carrying last/residual observation metadata."""
+
+    __slots__ = ("inner", "last_obs", "residual_obs", "hit_source")
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        last_obs: Optional[str] = None,
+        residual_obs: Optional[str] = None,
+        hit_source: Optional[str] = None,
+    ) -> None:
+        self.inner = inner
+        self.last_obs = last_obs
+        self.residual_obs = residual_obs
+        self.hit_source = hit_source
+
+
+def unwrap_residual_belief(belief: Any) -> Any:
+    return belief.inner if isinstance(belief, _ResidualStateEnvelope) else belief
+
+
 class EpisodicResidualWorldModel:
-    """Semi-parametric wrapper: symbolic dynamics plus train-only residuals.
+    """Semi-parametric wrapper: symbolic dynamics plus train-only text residuals.
 
     The memory stores empirical next-observation residuals keyed by normalized
     current observation and action. Conflicting keys are used only when the most
-    common target clears ``min_confidence``.
+    common target clears ``min_confidence``. Domain-specific heuristics are
+    disabled by default (`allow_domain_heuristics=False`) to keep text-residual
+    evaluation strictly empirical and environment-agnostic.
     """
 
     def __init__(
@@ -187,21 +215,38 @@ class EpisodicResidualWorldModel:
         max_entries: int = 0,
         min_count: int = 1,
         min_confidence: float = 1.0,
+        allow_domain_heuristics: bool = False,
     ) -> None:
         self.base_model = base_model
         self.env_name = env_name
         self.max_entries = max(0, int(max_entries or 0))
         self.min_count = max(1, int(min_count or 1))
         self.min_confidence = min(1.0, max(0.0, float(min_confidence)))
+        self.allow_domain_heuristics = bool(allow_domain_heuristics)
         self._memory: Dict[Tuple[str, str], str] = {}
         self._memory_confidence: Dict[Tuple[str, str], float] = {}
-        self._last_obs_by_belief_id: Dict[int, str] = {}
-        self._residual_by_prior_id: Dict[int, str] = {}
+        self._runtime_hits: int = 0
+        self._runtime_heuristic_hits: int = 0
+        self._runtime_misses: int = 0
         self._stats = self._build_memory(list(train_trajectories))
 
     @property
     def residual_stats(self) -> Dict[str, Any]:
-        return dict(self._stats)
+        out = dict(self._stats)
+        total_queries = self._runtime_hits + self._runtime_heuristic_hits + self._runtime_misses
+        out["runtime"] = {
+            "queries": total_queries,
+            "memory_hits": self._runtime_hits,
+            "heuristic_hits": self._runtime_heuristic_hits,
+            "misses": self._runtime_misses,
+            "memory_hit_rate": round(self._runtime_hits / float(total_queries), 4) if total_queries else 0.0,
+        }
+        return out
+
+    def reset_runtime_stats(self) -> None:
+        self._runtime_hits = 0
+        self._runtime_heuristic_hits = 0
+        self._runtime_misses = 0
 
     def _build_memory(self, trajectories: List[Trajectory]) -> Dict[str, Any]:
         buckets: Dict[Tuple[str, str], Counter[str]] = {}
@@ -253,45 +298,73 @@ class EpisodicResidualWorldModel:
         return getattr(self.base_model, name)
 
     def init_belief(self) -> Any:
-        return self.base_model.init_belief()
+        return _ResidualStateEnvelope(self.base_model.init_belief())
 
     def init_belief_from_observation(self, obs_text: str) -> Any:
         if hasattr(self.base_model, "init_belief_from_observation"):
-            belief = self.base_model.init_belief_from_observation(obs_text)
+            inner = self.base_model.init_belief_from_observation(obs_text)
         else:
-            belief = self.base_model.init_belief()
-            corrected = self.base_model.correct_belief(belief, obs_text)
-            belief = belief if corrected is None else corrected
-        self._last_obs_by_belief_id[id(belief)] = obs_text
-        return belief
+            inner = self.base_model.init_belief()
+            corrected = self.base_model.correct_belief(inner, obs_text)
+            inner = inner if corrected is None else corrected
+        return _ResidualStateEnvelope(inner, last_obs=obs_text)
 
     def parse_observation(self, obs_text: str) -> Any:
         return self.base_model.parse_observation(obs_text)
 
+    def check_precondition(self, belief: Any, action: str) -> Tuple[bool, str]:
+        check = getattr(self.base_model, "check_precondition", None)
+        return check(unwrap_residual_belief(belief), action) if check else (True, "")
+
+    def predict_signals(self, belief: Any, action: str, next_belief: Any) -> Dict[str, float]:
+        predict = getattr(self.base_model, "predict_signals", None)
+        if predict is None:
+            return {}
+        return predict(unwrap_residual_belief(belief), action, unwrap_residual_belief(next_belief))
+
     def correct_belief(self, belief_prior: Any, obs_text: str) -> Any:
-        corrected = self.base_model.correct_belief(belief_prior, obs_text)
-        belief = belief_prior if corrected is None else corrected
-        self._last_obs_by_belief_id[id(belief)] = obs_text
-        return belief
+        raw_prior = unwrap_residual_belief(belief_prior)
+        corrected = self.base_model.correct_belief(raw_prior, obs_text)
+        inner = raw_prior if corrected is None else corrected
+        return _ResidualStateEnvelope(inner, last_obs=obs_text)
 
     def predict_belief(self, belief: Any, action: str) -> Any:
-        current_obs = self._last_obs_by_belief_id.get(id(belief))
+        current_obs = belief.last_obs if isinstance(belief, _ResidualStateEnvelope) else None
+        raw_belief = unwrap_residual_belief(belief)
         residual_obs = self._lookup(current_obs, action)
-        if residual_obs is None and self.env_name == "webshop" and current_obs:
+        hit_source: Optional[str] = "memory" if residual_obs is not None else None
+        if (
+            residual_obs is None
+            and self.allow_domain_heuristics
+            and self.env_name == "webshop"
+            and current_obs
+        ):
             residual_obs = _webshop_heuristic_next_observation(current_obs, action)
-        try:
-            prior = self.base_model.predict_belief(belief, action)
-        except Exception:
-            prior = belief
-        if residual_obs is not None:
-            self._residual_by_prior_id[id(prior)] = residual_obs
-        return prior
+            if residual_obs is not None:
+                hit_source = "webshop_heuristic"
+
+        if hit_source == "memory":
+            self._runtime_hits += 1
+        elif hit_source == "webshop_heuristic":
+            self._runtime_heuristic_hits += 1
+        else:
+            self._runtime_misses += 1
+
+        prior = self.base_model.predict_belief(raw_belief, action)
+        return _ResidualStateEnvelope(
+            prior,
+            last_obs=residual_obs,
+            residual_obs=residual_obs,
+            hit_source=hit_source,
+        )
 
     def readout_observation(self, belief: Any, action: str = "") -> str:
-        residual_obs = self._residual_by_prior_id.pop(id(belief), None)
-        if residual_obs is not None:
-            return residual_obs
-        return self.base_model.readout_observation(belief, action) or ""
+        if isinstance(belief, _ResidualStateEnvelope) and belief.residual_obs is not None:
+            return belief.residual_obs
+        obs = self.base_model.readout_observation(unwrap_residual_belief(belief), action) or ""
+        if isinstance(belief, _ResidualStateEnvelope):
+            belief.last_obs = obs
+        return obs
 
     def predict_observation(self, belief: Any, action: str) -> str:
         prior = self.predict_belief(belief, action)

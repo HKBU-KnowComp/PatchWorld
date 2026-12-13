@@ -112,7 +112,7 @@ class {class_name}(BaseWorldModel):
 
     def init_belief_from_observation(self, obs_text: str) -> dict:
         belief = self.init_belief()
-        return self.correct_belief(belief, obs_text, "")
+        return self.correct_belief(belief, obs_text)
 
     def predict_belief(self, belief: dict, action: str) -> dict:
         # Predict step only (no observation correction): b' = f(b, a)
@@ -133,6 +133,15 @@ class {class_name}(BaseWorldModel):
 
     def parse_observation(self, obs_text: str) -> dict:
         # Return directly observed evidence / visible fields (reuse correction parsing logic).
+        ...
+
+    def check_precondition(self, belief: dict, action: str) -> tuple[bool, str]:
+        # Return (is_executable, reason). Reject blocked moves, missing tools/items, or invalid actions.
+        ...
+
+    def predict_signals(self, belief: dict, action: str, next_belief: dict = None) -> dict:
+        # Return {{"reward": float, "done": float, "goal_progress": float, "epistemic_uncertainty": float}}.
+        # Set reward=1.0, done=1.0 when win/goal state is reached; positive goal_progress when moving closer to goal/unlocking achievements.
         ...
 
     # Backward-compatible wrappers expected by existing evaluators.
@@ -202,7 +211,7 @@ class {class_name}(BaseWorldModel):
 
     def init_belief_from_observation(self, obs_text: str) -> dict:
         belief = self.init_belief()
-        return self.correct_belief(belief, obs_text, "")
+        return self.correct_belief(belief, obs_text)
 
     def predict_belief(self, belief: dict, action: str) -> dict:
         # Predict step only (no observation correction): b' = f(b, a)
@@ -220,6 +229,14 @@ class {class_name}(BaseWorldModel):
         ...
 
     def parse_observation(self, obs_text: str) -> dict:
+        ...
+
+    def check_precondition(self, belief: dict, action: str) -> tuple[bool, str]:
+        # Return (is_executable, reason). Reject actions invalid on current page/state.
+        ...
+
+    def predict_signals(self, belief: dict, action: str, next_belief: dict = None) -> dict:
+        # Return {{"reward": float, "done": float, "goal_progress": float, "epistemic_uncertainty": float}}.
         ...
 
     # Backward-compatible wrappers expected by existing evaluators.
@@ -325,13 +342,21 @@ class {class_name}(BaseWorldModel):
 
     def init_belief_from_observation(self, obs_text: str):
         belief = self.init_belief()
-        return self.correct_belief(belief, obs_text, "")
+        return self.correct_belief(belief, obs_text)
 
     def parse_observation(self, obs_text: str) -> dict:
         ...
 
+    def check_precondition(self, belief, action: str) -> tuple[bool, str]:
+        # Return (is_valid, reason_if_invalid) based on belief preconditions
+        return True, ""
+
     def predict_belief(self, belief, action: str):
         # Predict step only (no correction): b' = f(b, a)
+        ...
+
+    def predict_signals(self, belief, action: str, next_belief=None) -> dict:
+        # Return {{"reward": float, "done": float, "goal_progress": float, "epistemic_uncertainty": float}}
         ...
 
     def correct_belief(self, belief_prior, obs_text: str):
@@ -455,6 +480,43 @@ ENV_PROMPT_GUIDANCE: Dict[str, str] = {
 - For blocked moves, prefer near-copy rendering of the previous observation with unchanged coordinates and explicit wall/failure wording.
 - `parse_observation(render_observation(...))` must recover the same maze state as `transition(...)`; omitting wall text is invalid even if coordinates are correct.
 """.strip(),
+    "crafter": """
+- Crafter observations combine local terrain/entity descriptions (grass, tree, stone, coal, iron, water, cow, zombie, skeleton, crafting table, furnace), agent vitals (health, food, drink, energy), and inventory counts.
+- Track explicit `inventory` counts, `vitals`, `facing`, local terrain/objects around the player, and placed stations (`table`, `furnace`).
+- Enforce tech-tree preconditions in `check_precondition` and `predict_belief`: e.g., `make_wood_pickaxe` requires `wood >= 1` and nearby `table`; mining `stone` requires `wood_pickaxe >= 1`; mining `iron` requires `stone_pickaxe >= 1`.
+- Update `predict_signals` when new resources/tools/achievements are unlocked (`reward > 0`, `goal_progress > 0`).
+""".strip(),
+    "babaisai": """
+- Baba Is AI (`babaisai`) is a deterministic symbolic grid puzzle where pushing word tiles (`baba`, `is`, `you`, `wall`, `stop`, `key`, `win`, `door`, `push`, `ball`) dynamically changes the active physics rules!
+- Parse `Active rules:` (e.g. `key is win`, `baba is you`, `wall is stop`) AND `Objects on the map:` relative step offsets (`<k> step/steps to the left/right` and `<m> step/steps up/down` relative to YOU).
+- CRITICAL: Store map entities as a LIST of `(dx, dy, name, is_rule)` items or `dict[(x, y), list]` — NEVER key a dict by `name` or `(name, is_rule)` because multiple `is`, `wall`, or `door` tiles exist simultaneously on the same map!
+- In `predict_belief(belief, action)`, resolve movement (`idle`, `up`, `right`, `down`, `left`) using the CURRENT active rules: check `stop` collisions and `push` chains, shift non-YOU map object offsets inversely to YOU's movement (`up` increases relative `down` / decreases `up`), move pushed objects/rule tiles, recompute `Active rules:` when `<noun>`, `is`, `<property>` align horizontally (left->right) or vertically (top->bottom), and set `done=1.0, reward=1.0` in `predict_signals` when YOU reaches a `win` object!
+- Render `readout_observation` in the exact `Active rules:\n...\n\nObjects on the map:\n...` format observed in the trajectories (`1 step` singular vs `2 steps` plural).
+""".strip(),
+    "balrog_babyai": """
+- BALROG BabyAI-Text (`balrog_babyai`) provides `You are facing {east|south|west|north}.` followed by relative egocentric object/wall lines (`a wall 1 step forward`, `a green key 2 steps left`, etc.).
+- Track `mission`, `direction` (`east`, `south`, `west`, `north`), `carrying`, and egocentric/allocentric `entities` & `walls`.
+- `turn left` / `turn right` rotate `direction` AND rotate egocentric coordinates (`forward`/`left`/`right`); `go forward` advances 1 step unless `a wall 1 step forward` or closed/locked door blocks movement.
+- `pick up`, `drop`, `toggle` interact with the entity `1 step forward`. Set `reward > 0, done = 1.0` in `predict_signals` when mission goal is achieved.
+""".strip(),
+    "babaisyou": """
+- Baba Is You is a deterministic symbolic grid puzzle where pushing word tiles (`BABA`, `IS`, `YOU`, `WALL`, `STOP`, `FLAG`, `WIN`, `ROCK`, `PUSH`) dynamically changes the active physics rules!
+- Parse the full grid/object coordinates AND extract all active `<NOUN> IS <PROPERTY>` rules on every step.
+- In `predict_belief(belief, action)`, resolve movement (`up`, `down`, `left`, `right`, `idle`) using the CURRENT active rules: find all `YOU` entities, check `STOP` collisions and `PUSH` chains, move pushed objects/word tiles, recompute active `IS` rules after movement, and check overlap with `WIN` entities (`done=1.0, reward=1.0` in `predict_signals`).
+- Render `readout_observation` in the exact BALROG text format observed in the trajectories.
+""".strip(),
+    "twenty_fourty_eight": """
+- 2048 (`twenty_fourty_eight`) has an exact deterministic board-slide/merge mechanic (`up`, `down`, `left`, `right`) followed by a stochastic new tile spawn (`2` with prob 0.9, `4` with prob 0.1).
+- Parse the exact 4x4 numeric board into `belief["board"]` (list of 4 lists of ints) and `score`.
+- In `check_precondition(belief, action)`, return `(False, "no_board_change")` if sliding in `action` direction neither moves nor merges any tile!
+- In `predict_belief(belief, action)`, execute the exact 2048 slide-and-merge rule (each merged tile merges at most once per move!), compute merge delta as `predicted_reward`, and track empty cells for spawn uncertainty (`epistemic_uncertainty > 0` when empty cells exist).
+- Render `readout_observation` using the exact board formatting observed in the prompt examples.
+""".strip(),
+    "minihack": """
+- MiniHack observations contain dungeon map/glyphs or text descriptions, message log, and character stats (`HP`, `Pw`, `AC`, `Xp`, position, inventory).
+- Track player coordinates, local dungeon walls/corridors/doors/stairs/monsters, `hp`, and `inventory`.
+- Distinguish cardinal/diagonal movement (`north`, `south`, `east`, `west`, `northeast`, etc.) and interactions (`open`, `kick`, `search`, `pickup`, `apply`), preserving blocked-wall messages when moving into solid rock/closed doors.
+""".strip(),
 }
 
 ENV_PLACEHOLDER_PATTERNS: Dict[str, List[str]] = {
@@ -530,5 +592,34 @@ Fix the code so that:
 6. Do NOT hardcode values from training examples — the fix must generalise.
 
 Output the complete corrected Python code, nothing else.
+"""
+
+METHOD_PATCH_PROMPT = """You are performing SURGICAL METHOD-LEVEL REPAIR on a Python world model for `{env_name}`.
+
+Current full class code (read-only context — do NOT rewrite unaffected methods):
+```python
+{code}
+```
+
+Target method(s) to repair: `{target_methods}`
+
+Single-step & multi-step rollout counterexamples:
+{errors}
+
+Failure bucket summary:
+{error_summary}
+
+Task:
+Rewrite ONLY the method(s) `{target_methods}` (plus any small private `_helper` methods you need inside the class) so that:
+1. All shown single-step AND multi-step autoregressive rollout errors are resolved without breaking working logic.
+2. `check_precondition`, `predict_belief`, `readout_observation`, and `parse_observation` remain mutually consistent.
+3. Never hardcode episode-specific object IDs, coordinates, or strings — generalize the parametric rule.
+
+Output ONLY a minimal class stub containing the updated method definition(s):
+```python
+class PatchStub:
+    def <method_name>(self, ...):
+        ...
+```
 """
 

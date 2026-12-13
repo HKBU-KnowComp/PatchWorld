@@ -1,7 +1,11 @@
 __pycache__/
 *.pyc
+*.pyo
 .pytest_cache/
 .venv/
+.deepinfra_api_key
+.mimo_api_key
+.env
 artifacts/
 dist/
 build/

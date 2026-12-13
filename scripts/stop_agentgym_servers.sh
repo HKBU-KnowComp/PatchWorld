@@ -4,13 +4,13 @@ set -euo pipefail
 # Stop all AgentGym servers on default ports.
 # Matches start_agentgym_servers.sh core/full profiles.
 
-ports=(36001 36002 36003 36004 36005 36006 36007 36008 36009 36010 36011 36012 36013 36014)
+ports=(36001 43113 43111 43112 43101 43114 43115 36007 36008 36009 36010 36011 36012 36013 36014)
 args=()
 for p in "${ports[@]}"; do
   args+=(-ti:"${p}")
 done
 
-pids="$(lsof "${args[@]}" 2>/dev/null || true)"
+pids="$(lsof -a "${args[@]}" -sTCP:LISTEN 2>/dev/null || true)"
 if [[ -z "${pids}" ]]; then
   echo "[stop-agentgym] no processes found on AgentGym ports"
   exit 0

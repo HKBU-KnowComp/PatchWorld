@@ -39,7 +39,7 @@ hf upload "${HF_REPO}" "${SOURCE_DIR}" . \
   --exclude "*.tar.gz" \
   --commit-message "${COMMIT_MESSAGE}"
 
-DATASET_README="${REPO_ROOT}/data/huggingface/README.md"
+DATASET_README="${DATASET_README:-${REPO_ROOT}/data/huggingface/README.md}"
 if [[ -f "${DATASET_README}" ]]; then
   hf upload "${HF_REPO}" "${DATASET_README}" README.md \
     --repo-type dataset \

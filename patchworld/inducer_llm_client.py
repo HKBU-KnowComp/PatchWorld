@@ -58,6 +58,7 @@ class LLMClient:
         model: str = "Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo",
         api_key: str | None = None,
         base_url: str | None = None,
+        seed: int | None = None,
     ):
         self.model = model
         self.api_key = api_key or self._load_api_key()
@@ -68,6 +69,8 @@ class LLMClient:
             or os.getenv("MIMO_BASE_URL")
             or "https://api.deepinfra.com/v1/openai"
         ).rstrip("/")
+        seed_env = os.getenv("PATCHWORLD_LLM_SEED", "").strip()
+        self.seed = seed if seed is not None else (int(seed_env) if seed_env else None)
         self.max_concurrent_requests_per_model = max(
             int(os.getenv("PATCHWORLD_LLM_MAX_CONCURRENT_PER_MODEL", "400")), 1
         )
@@ -192,17 +195,17 @@ class LLMClient:
                     )
 
     def _cache_key(self, *, op_name: str, system: str, prompt: str, temperature: float) -> str:
-        payload = "\n".join(
-            [
-                "v1",
-                self.base_url,
-                self.model,
-                op_name,
-                f"{temperature:.4f}",
-                system,
-                prompt,
-            ]
-        )
+        parts = [
+            "v1",
+            self.base_url,
+            self.model,
+            op_name,
+            f"{temperature:.4f}",
+        ]
+        if self.seed is not None:
+            parts.append(f"seed={int(self.seed)}")
+        parts.extend([system, prompt])
+        payload = "\n".join(parts)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _cache_get(self, key: str) -> Optional[Tuple[str, Dict[str, int]]]:
@@ -328,6 +331,7 @@ class LLMClient:
         key = (
             os.getenv("PATCHWORLD_LLM_API_KEY")
             or os.getenv("DEEPINFRA_API_KEY")
+            or os.getenv("DEEPINFRA_TOKEN")
             or os.getenv("MIMO_API_KEY")
         )
         if key:
@@ -337,7 +341,7 @@ class LLMClient:
                 return key_file.read_text(encoding="utf-8").strip()
         raise RuntimeError(
             "World-model induction requires a DeepInfra-style API key. "
-            "Set PATCHWORLD_LLM_API_KEY, DEEPINFRA_API_KEY, MIMO_API_KEY, "
+            "Set PATCHWORLD_LLM_API_KEY, DEEPINFRA_API_KEY, DEEPINFRA_TOKEN, MIMO_API_KEY, "
             "or create .deepinfra_api_key / .mimo_api_key."
         )
 
@@ -456,30 +460,42 @@ class LLMClient:
                     total_wait_s += delay
         raise RuntimeError(f"{op_name} failed after retries")
 
-    def generate(self, prompt: str) -> str:
-        system = "You are a precise Python code generator."
-        temperature = 0.2
+    def generate(
+        self,
+        prompt: str,
+        *,
+        temperature: float = 0.2,
+        max_tokens: Optional[int] = None,
+        system: Optional[str] = None,
+    ) -> str:
+        sys_msg = system or "You are a precise Python code generator."
+        temp = float(temperature)
         cache_key = self._cache_key(
             op_name="llm.generate",
-            system=system,
+            system=sys_msg,
             prompt=prompt,
-            temperature=temperature,
+            temperature=temp,
         )
         cached = self._cache_get(cache_key)
         if cached is not None:
             content, usage = cached
             self._accumulate_usage_dict(usage)
             return content
+        req_kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temp,
+        }
+        if max_tokens is not None and max_tokens > 0:
+            req_kwargs["max_tokens"] = int(max_tokens)
+        if self.seed is not None:
+            req_kwargs["seed"] = int(self.seed)
         resp = self._call_with_retries(
             "llm.generate",
-            lambda: self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=temperature,
-            ),
+            lambda: self.client.chat.completions.create(**req_kwargs),
         )
         usage = self._usage_from_response(resp)
         self._accumulate_usage_dict(usage)
@@ -490,7 +506,7 @@ class LLMClient:
             key=cache_key,
             op_name="llm.generate",
             prompt=prompt,
-            temperature=temperature,
+            temperature=temp,
             content=content,
             usage=usage,
         )
@@ -514,16 +530,19 @@ class LLMClient:
             content, usage = cached
             self._accumulate_usage_dict(usage)
             return content
+        rules_kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+        }
+        if self.seed is not None:
+            rules_kwargs["seed"] = int(self.seed)
         resp = self._call_with_retries(
             "llm.extract_rules",
-            lambda: self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=temperature,
-            ),
+            lambda: self.client.chat.completions.create(**rules_kwargs),
         )
         usage = self._usage_from_response(resp)
         self._accumulate_usage_dict(usage)

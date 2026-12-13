@@ -1,287 +1,151 @@
 # PatchWorld
 
-Standalone implementation of the PatchWorld code-based world-model induction
-pipeline used in the paper experiments.
+<div align="center">
+  <p>Gradient-free optimization of executable world models for agent environments</p>
+  <a href="https://arxiv.org/abs/2605.30880"><img src="https://img.shields.io/badge/arXiv-2605.30880-B31B1B?logo=arxiv&logoColor=white" alt="arXiv"></a>
+  <a href="https://arxiv.org/pdf/2605.30880v5"><img src="https://img.shields.io/badge/Paper-PDF-B31B1B?logo=adobeacrobatreader&logoColor=white" alt="Paper PDF"></a>
+  <a href="https://our0boros.party/projects/patchworld/"><img src="https://img.shields.io/badge/Project-Website-2563EB?logo=googlechrome&logoColor=white" alt="Project website"></a>
+  <a href="https://huggingface.co/datasets/HKBU-KnowComp/patchworld-trajectories"><img src="https://img.shields.io/badge/Hugging_Face-Dataset-FFD21E?logo=huggingface&logoColor=black" alt="Hugging Face dataset"></a>
+</div>
 
-It includes:
-- LLM-driven symbolic world-model induction with TracePatch-style repair.
-- Replay-based validation and model selection.
-- One-step, rollout, and live-agent (RQ3) evaluation utilities.
-- Optional train-only residual memory wrapper.
+![Figure 1. Three coupled challenges of black-box text POMDP code induction: hidden state, unstructured text observations, and underdetermined preconditions from passive logs.](assets/figure-1-challenges.svg)
+
+Figure 1. The illustration shows how an executable belief model handles hidden state and text observations, and why passive interaction logs alone may not identify valid action preconditions.
+
+PatchWorld learns executable world models from offline observation-action trajectories. It mines contrastive transitions, synthesizes a symbolic state model, and repairs replay failures with typed, AST-checked code edits. The resulting frozen predictor runs without LLM calls.
+
+The repository includes three predictor variants: a symbolic program, a program with train-only text residual memory, and a program with selection-gated executable belief-state patches. Evaluation covers one-step fidelity, autoregressive rollouts, action discrimination, and live planning.
+
+The benchmark includes ten interactive text environments: seven AgentGym environments (`alfworld`, `babyai`, `maze`, `sciworld`, `textcraft`, `webshop`, `wordle`) and three BALROG environments (`babaisai`, `balrog_babyai`, `crafter`). The Maze set uses a deduplicated 272-task pool. Comparative baselines include `ReAct`, `Pure-WM`, `LLM-Direct`, `POMDP-Coder`, `WorldCoder`, `PoE-World`, and `GGP-CWM`.
+
+## Key Results (10-Environment Macro, DeepSeek-V4-Flash)
+
+| Method | Pred. LLM? | Offline Token F1 (L1) | State Match (L2) | Rollout F1 | Action Top-1 | Online SR (%, $H=3$) |
+|---|---:|---:|---:|---:|---:|---:|
+| ReAct (Model-Free) | -- | -- | -- | -- | -- | 53.2 |
+| Pure-WM (Zero-LLM) | No | -- | -- | -- | -- | 26.8 |
+| POMDP-Coder | No | 0.691 | 0.479 | 0.571 | 0.539 | 52.6 |
+| WorldCoder | No | 0.659 | 0.554 | 0.552 | 0.487 | 55.0 |
+| GGP-CWM | No | 0.474 | 0.527 | 0.405 | 0.315 | 58.8 |
+| PoE-World | No | 0.625 | 0.601 | 0.521 | 0.489 | 64.0 |
+| PatchWorld (Simple) | No | 0.783 | 0.694 | 0.721 | 0.573 | 64.2 |
+| PatchWorld (Text-Res) | No | 0.791 | 0.698 | 0.733 | 0.585 | 62.6 |
+| PatchWorld (Belief-Exec) | No | 0.795 | 0.693 | 0.730 | 0.603 | 64.0 (65.4 at $H=1$) |
+
+With Qwen3-Coder-480B as the synthesis backbone, PatchWorld Simple at $H=3$ reaches 68.4% 10-environment online success rate (+15.2 pp over ReAct).
 
 ## Install
 
-Default: create a venv and install into it.
+Create a virtual environment (or conda environment) and install PatchWorld along with the AgentGym client:
 
 ```bash
-cd /path/to/patchworld
 python -m venv .venv
 source .venv/bin/activate
 bash scripts/install.sh
 ```
 
-Or create a named conda env in one step:
+Or create a named conda environment in one step:
 
 ```bash
-cd /path/to/patchworld
 PATCHWORLD_CONDA_ENV=patchworld bash scripts/install.sh
 conda activate patchworld
 ```
 
-`scripts/install.sh` installs PatchWorld plus the **AgentGym client from GitHub**
-(PyPI releases are stale; do not `pip install agentenv`):
+`scripts/install.sh` installs PatchWorld in editable mode plus the AgentGym client from GitHub with `--no-deps` so it does not overwrite PatchWorld's dependencies (`torch`, `transformers`, `requests`, etc.).
+
+To run the local unit and runtime-integrity test suite (no LLM API key or live server required):
 
 ```bash
-pip install -e .
-pip install "git+https://github.com/marcos0318/AgentGym.git#subdirectory=agentenv" --no-deps
-python -m nltk.downloader punkt
+pip install -e ".[dev]"
+python -m pytest -q tests test_scripts
 ```
 
-The `--no-deps` flag keeps AgentGym from overwriting PatchWorld's runtime
-packages (`torch`, `transformers`, `requests`, etc.).
+Security note: During induction and validation, PatchWorld executes LLM-synthesized Python world-model code locally. Run `patchworld-induce` / `patchworld-benchmark` in an isolated environment (e.g., container or dedicated VM) with least-privilege credentials.
 
-Override the GitHub source if needed:
+## Download Data (Hugging Face)
+
+Trajectory splits are not stored in this GitHub repository. Download them from Hugging Face:
+
+- Dataset: [HKBU-KnowComp/patchworld-trajectories](https://huggingface.co/datasets/HKBU-KnowComp/patchworld-trajectories)
 
 ```bash
-AGENTGYM_GIT_URL=git+https://github.com/marcos0318/AgentGym.git#subdirectory=agentenv \
-bash scripts/install.sh
+pip install -U huggingface_hub
+bash scripts/download_data.sh
 ```
 
-## Required Data Format
-
-PatchWorld expects JSONL trajectory files with:
+This populates `artifacts/patchworld/data_release/` with per-environment JSONL files and `manifest.json`. Each trajectory line has:
 - `metadata`: `env`, `item_id`, `task_idx`, `rollout_index`, `split`, `success`, `total_reward`
 - `transitions`: list of `{observation, action, next_observation, reward, done}`
 
+## Environment Variables
+
+Configure any OpenAI-compatible LLM endpoint for world-model induction and online planning:
+
+- `PATCHWORLD_LLM_API_KEY` (or `DEEPINFRA_API_KEY`)
+- `PATCHWORLD_LLM_BASE_URL` (optional; defaults to the configured OpenAI-compatible endpoint)
+- `PATCHWORLD_LLM_CACHE=1` (optional SQLite response cache)
+
 ## Quick Start
 
-Download the trajectory splits first (see [Download Data](#download-data-hugging-face)).
-
-Induce + evaluate one environment:
-
-```bash
-patchworld-benchmark \
-  --env maze \
-  --train_glob "artifacts/patchworld/data_release/maze/maze_traj_train.jsonl" \
-  --eval_glob "artifacts/patchworld/data_release/maze/maze_traj_test.jsonl" \
-  --output_dir artifacts/patchworld/results
-```
-
-Induce model only:
+### 1. Induce a Symbolic World Model
 
 ```bash
 patchworld-induce \
   --env maze \
-  --train_glob "artifacts/patchworld/data_release/maze/maze_traj_train.jsonl" \
-  --output_model artifacts/patchworld/generated/maze_model.py
+  --train_glob "artifacts/patchworld/splits_v2/maze/train.jsonl" \
+  --output_model artifacts/patchworld/generated/maze_world_model.py
 ```
 
-## Download Data (Hugging Face)
+### 2. Offline Fidelity & Rollout Evaluation (RQ1 / RQ2)
 
-Trajectory splits are **not** stored in this GitHub repo. Download them from Hugging Face:
-
-- Dataset: [HKBU-KnowComp/patchworld-trajectories](https://huggingface.co/datasets/HKBU-KnowComp/patchworld-trajectories)
-
-Install the Hugging Face CLI if needed:
+Run a quick pilot across all three PatchWorld variants (Simple, Text-Res, Belief-Exec):
 
 ```bash
-pip install -U huggingface_hub
+bash scripts/pilot_rq12.sh maze
 ```
 
-Download into the default location used by the experiment scripts:
+Or run the full benchmark CLI directly (all three variants + multi-step rollout):
 
 ```bash
-bash scripts/download_data.sh
+patchworld-benchmark \
+  --env maze \
+  --train_glob "artifacts/patchworld/splits_v2/maze/train.jsonl" \
+  --val_repair_glob "artifacts/patchworld/splits_v2/maze/val_repair.jsonl" \
+  --val_select_glob "artifacts/patchworld/splits_v2/maze/val_select.jsonl" \
+  --eval_glob "artifacts/patchworld/splits_v2/maze/test.jsonl" \
+  --model deepseek-ai/DeepSeek-V4-Flash-0731 \
+  --use_residual_memory \
+  --use_belief_residual \
+  --run_rollout
 ```
 
-This writes files to `artifacts/patchworld/data_release/`.
+### 3. Shared-Instance Live Planning (RQ3)
 
-Manual download:
-
-```bash
-hf download HKBU-KnowComp/patchworld-trajectories \
-  --repo-type dataset \
-  --local-dir artifacts/patchworld/data_release \
-  --exclude "*.tar.gz"
-```
-
-Expected layout after download:
-
-- `artifacts/patchworld/data_release/<env>/<env>_traj_{train,val,test}.jsonl`
-- `artifacts/patchworld/data_release/manifest.json`
-
-The helper scripts default to `DATA_ROOT=artifacts/patchworld/data_release`.
-
-If you maintain the dataset, upload from a packaged local copy with:
-
-```bash
-bash scripts/upload_data.sh
-```
-
-## Experiment Commands
-
-Use the helper scripts for paper-style runs:
-
-```bash
-# RQ1: one-step fidelity
-bash scripts/run_rq1.sh
-
-# RQ2: rollout robustness
-bash scripts/run_rq2.sh
-
-# RQ3: live planning (requires AgentGym install + servers)
-bash scripts/run_rq3.sh
-```
-
-For full details, see `EXPERIMENTS.md`.
-
-## Comparative Baselines
-
-Baseline launchers for LLM-Direct, Word2World, PoE-World, and WorldCoder live in
-`test_scripts/baselines/`. They expose the paper-aligned comparisons, default to
-PatchWorld's downloaded trajectory splits, and write to
-`artifacts/patchworld/baselines/`. Word2World also exposes the Qwen observation
-SFT training path from `/data/jbai/abduct-world/test_scripts/qwen_observation`.
-
-```bash
-python test_scripts/baselines/run.py --baseline llm-direct --smoke
-python test_scripts/baselines/run.py --baseline word2world --rq train --smoke
-python test_scripts/baselines/run.py --baseline word2world --rq rq12 --smoke
-```
-
-PoE-World and WorldCoder use the revised bug-fixed implementation from
-`https://github.com/marcos0318/poe-world` via `POE_WORLD_REPO` and should be run
-from the separate `poeworld` conda environment:
-
-```bash
-conda activate poeworld
-python test_scripts/baselines/run.py --baseline poeworld --rq rq12 --smoke
-python test_scripts/baselines/run.py --baseline poeworld --rq rq3 --smoke
-python test_scripts/baselines/run.py --baseline worldcoder --rq rq12 --smoke
-python test_scripts/baselines/run.py --baseline worldcoder --rq rq3 --smoke
-```
-
-See `test_scripts/baselines/README.md` for all overrides.
-
-## Environment Variables
-
-LLM API settings (OpenAI-compatible):
-- `PATCHWORLD_LLM_API_KEY` (or `DEEPINFRA_API_KEY`)
-- `PATCHWORLD_LLM_BASE_URL` (optional)
-- `PATCHWORLD_LLM_CACHE=1` to enable SQLite cache
-
-## RQ3 Prerequisite (Live Planning)
-
-PatchWorld itself (including the AgentGym HTTP client) is installed by
-`bash scripts/install.sh` above. RQ3 additionally needs **separate conda envs
-per AgentGym server** — do not run multiple servers from one shared conda env.
-
-### 1) Install AgentGym server envs (one conda env each)
-
-Clone AgentGym once if you have not already:
-
-```bash
-git clone --recursive https://github.com/marcos0318/AgentGym ../AgentGym
-```
-
-Then bootstrap the core paper servers:
-
-```bash
-bash scripts/install_agentgym_envs.sh
-```
-
-| Conda env | Server package | Notes |
-|---|---|---|
-| `agentenv-alfworld` | `agentenv-alfworld` | runs `setup.sh` |
-| `agentenv-sciworld` | `agentenv-sciworld` | Python 3.8 |
-| `agentenv-babyai` | `agentenv-babyai` | |
-| `agentenv-lmrlgym` | `agentenv-lmrlgym` | maze/wordle; uses `environment.yml` |
-| `agentenv-textcraft` | `agentenv-textcraft` | launch from package dir |
-| `agentenv-webshop` | `agentenv-webshop` | uses `environment.yml` + `setup.sh` |
-
-Install a subset only:
-
-```bash
-ONLY_ENVS=lmrlgym bash scripts/install_agentgym_envs.sh
-```
-
-Custom conda env names (use the same names when starting servers):
-
-```bash
-CONDA_ENV_LMRLGYM=pw-test-lmrlgym \
-ONLY_ENVS=lmrlgym \
-bash scripts/install_agentgym_envs.sh
-
-ONLY_SERVERS=lmrlgym \
-CONDA_ENV_LMRLGYM=pw-test-lmrlgym \
-bash scripts/start_agentgym_servers.sh
-```
-
-Available overrides: `CONDA_ENV_ALFWORLD`, `CONDA_ENV_SCIWORLD`,
-`CONDA_ENV_BABYAI`, `CONDA_ENV_LMRLGYM`, `CONDA_ENV_TEXTCRAFT`,
-`CONDA_ENV_WEBSHOP`.
-
-Per-server launch commands are documented in each `agentenv-*` package under
-the [AgentGym](https://github.com/marcos0318/AgentGym) repository.
-
-### 2) Start servers
-
-```bash
-bash scripts/start_agentgym_servers.sh
-```
-
-Stop all servers:
-
-```bash
-bash scripts/stop_agentgym_servers.sh
-```
-
-Default port mapping:
-- `36001`: alfworld
-- `36002`: sciworld
-- `36003`: babyai
-- `36004`: lmrlgym (maze/wordle)
-- `36005`: textcraft
-- `36006`: webshop
-
-### 3) Run RQ3
-
-Uses the latest induced model per env from RQ1 output by default:
-
-```bash
-bash scripts/run_rq3.sh
-```
-
-Quick smoke test (3 tasks, maze only):
-
-```bash
-ENVS=maze RQ1_DIR=artifacts/patchworld/results/rq1_smoke \
-OUT_DIR=artifacts/patchworld/results/rq3_smoke \
-NUM_TASKS=3 MAX_STEPS=10 \
-bash scripts/run_rq3.sh
-```
+See [EXPERIMENTS.md](EXPERIMENTS.md) for setting up AgentGym / BALROG servers, running `patchworld-rq3`, and executing comparative baselines (`patchworld-external-baselines`).
 
 ## Repository Layout
 
-- `patchworld/`: core package (induction, validator, evaluator, residual memory)
-- `patchworld/cli/`: standalone experiment CLIs
-- `scripts/`: AgentGym install and server-management helpers for RQ3
-- `EXPERIMENTS.md`: end-to-end runbook for RQ1/RQ2/RQ3
-- `examples/generated_world_models/`: appendix example induced models
-
+- `patchworld/`: Core package — contrastive induction, parser-gated synthesis, AST-verified CEGIS repair, belief-state & text residual patches, offline evaluator, lookahead planner, AgentGym HTTP & BALROG clients.
+- `patchworld/cli/`: CLI entry points (`patchworld-induce`, `patchworld-benchmark`, `patchworld-rq3`, `patchworld-external-baselines`, `patchworld-package-data`).
+- `patchworld/baselines/`: Comparative baseline implementations and shared evaluation harnesses (`harness`, `pomdp_text`, `ggp_cwm`).
+- `examples/generated_world_models/`: Induced symbolic world models for all 10 benchmark environments (7 AgentGym + 3 BALROG).
+- `scripts/`: Installation, Hugging Face data download/upload, AgentGym server lifecycle, Frozen Maze setup, and pilot/sweep runners.
+- `tests/` & `test_scripts/`: Offline unit tests and runtime-integrity guards.
+- `EXPERIMENTS.md`: End-to-end reproduction guide for RQ1, RQ2, RQ3, and baselines.
 
 ## Citation
 
-Please cite our paper if you think this project interesting or useful. 
-```
+If you find PatchWorld useful in your research, please cite:
+
+```bibtex
 @misc{bai2026patchworldgradientfreeoptimizationexecutable,
-      title={PatchWorld: Gradient-Free Optimization of Executable World Models}, 
-      author={Jiaxin Bai and Yue Guo and Yifei Dong and Jiaxuan Xiong and Tianshi Zheng and Yixia Li and Tianqing Fang and Yufei Li and Yisen Gao and Haoyu Huang and Zhongwei Xie and Hong Ting Tsang and Zihao Wang and Lihui Liu and Jeff Pan and Yangqiu Song},
+      title={PatchWorld: Gradient-Free Optimization of Executable World Models for Agent Environments},
+      author={Jiaxin Bai and Hongjun Xu and Yue Guo and Yifei Dong and Jiaxuan Xiong and Tianshi Zheng and Yixia Li and Tianqing Fang and Yufei Li and Yisen Gao and Haoyu Huang and Zhongwei Xie and Hong Ting Tsang and Zihao Wang and Lihui Liu and Jeff Z. Pan and Yangqiu Song},
       year={2026},
       eprint={2605.30880},
       archivePrefix={arXiv},
       primaryClass={cs.CL},
-      url={https://arxiv.org/abs/2605.30880}, 
+      url={https://arxiv.org/abs/2605.30880},
 }
 ```
 
