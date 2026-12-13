@@ -7,12 +7,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import json
 import uuid
 
+from patchworld.ast_patcher import infer_target_methods_from_errors, splice_methods_into_class
 from patchworld.inducer_constants import SPATIAL_ENVS
 from patchworld.inducer_llm_client import LLMClient
 from patchworld.inducer_prompts import (
     API_CODING_PROMPT,
     EPISTEMIC_CODING_PROMPT,
     ENV_PROMPT_GUIDANCE,
+    METHOD_PATCH_PROMPT,
     REFINE_PROMPT,
     SPATIAL_CODING_PROMPT,
 )
@@ -21,11 +23,13 @@ from patchworld.inducer_transition_sampling import (
     _outcome_type,
     _sciworld_task_family,
     _task_text_from_observation,
+    format_causal_windows,
+    select_causal_windows,
     select_contrastive_examples,
     select_random_examples,
 )
 from patchworld.worldmodel_data import Trajectory, Transition
-from patchworld.worldmodel_validator import validate_model
+from patchworld.worldmodel_validator import load_model_from_code, validate_model, validate_rollout_drift
 
 NAIVE_INDUCTION = "naive_induction"
 TRACEPATCH_INDUCTION = "tracepatch"
@@ -74,6 +78,13 @@ class Inducer:
         initial_load_error_retries: int = 5,
         disable_validation_gate: bool = False,
         disable_interface_constraints: bool = False,
+        enable_causal_windows: bool = True,
+        causal_window_len: int = 4,
+        causal_max_windows: int = 6,
+        enable_rollout_validation: bool = True,
+        rollout_validation_horizon: int = 4,
+        enable_surgical_ast_patch: bool = True,
+        pareto_archive_size: int = 3,
         **legacy_kwargs: Any,
     ) -> None:
         self.llm = llm
@@ -107,6 +118,13 @@ class Inducer:
         self.initial_load_error_retries = max(0, int(initial_load_error_retries))
         self.disable_validation_gate = bool(disable_validation_gate)
         self.disable_interface_constraints = bool(disable_interface_constraints)
+        self.enable_causal_windows = bool(enable_causal_windows and not random_transition_sampling)
+        self.causal_window_len = max(2, int(causal_window_len))
+        self.causal_max_windows = max(0, int(causal_max_windows))
+        self.enable_rollout_validation = bool(enable_rollout_validation)
+        self.rollout_validation_horizon = max(2, int(rollout_validation_horizon))
+        self.enable_surgical_ast_patch = bool(enable_surgical_ast_patch)
+        self.pareto_archive_size = max(1, int(pareto_archive_size))
         self.legacy_kwargs = dict(legacy_kwargs)
 
     # ------------------------------------------------------------------
@@ -255,9 +273,24 @@ class Inducer:
 
         transitions = self._select_induction_transitions(trajectories)
         transition_text = self._format_transitions(transitions)
+        causal_windows = (
+            select_causal_windows(
+                trajectories,
+                window_len=self.causal_window_len,
+                max_windows=self.causal_max_windows,
+            )
+            if self.enable_causal_windows
+            else []
+        )
+        if causal_windows:
+            transition_text = (
+                f"{transition_text}\n\n"
+                "## Multi-Step Causal Trajectory Windows (open-loop consistency examples)\n"
+                f"{format_causal_windows(causal_windows)}"
+            )
         rules = (
-            "No separate rule extraction is used. Infer the transition dynamics "
-            "directly from the contrastive examples."
+            "No separate rule extraction is used. Infer both single-step and multi-step "
+            "transition dynamics directly from the contrastive examples and causal windows."
         )
         prompt = self._build_coding_prompt(
             env_name,
@@ -267,7 +300,7 @@ class Inducer:
             transition_text,
         )
 
-        code = self._extract_code(self.llm.generate(prompt))
+        code = self._extract_code(self.llm.generate(prompt, temperature=0.2, max_tokens=6144))
         self._save_model_snapshot(
             env_name=env_name,
             phase="initial",
@@ -315,36 +348,96 @@ class Inducer:
                     best_code = retry_code
                     best_errors = retry_errors
                     best_score = retry_score
+                if not self._has_load_error(retry_errors):
+                    break
             code = best_code
             errors = best_errors
             current_score = best_score
         round_history: List[Dict[str, Any]] = []
         no_improve_rounds = 0
+        pareto_archive: List[Dict[str, Any]] = [
+            {
+                "code": code,
+                "errors": errors,
+                "score": current_score,
+                "rollout_errors": sum(1 for e in errors if "rollout_" in str(e.get("error_type", ""))),
+            }
+        ]
 
         for round_idx in range(1, self.max_refine_rounds + 1):
             if not errors:
                 break
 
-            diagnosis = self._diagnose_failures(errors)
-            prioritized_errors = self._prioritize_failures(errors)
+            parent_entry = pareto_archive[(round_idx - 1) % len(pareto_archive)]
+            parent_code = parent_entry["code"] if round_idx > 1 and no_improve_rounds > 0 else code
+            parent_errors = parent_entry["errors"] if parent_code != code else errors
+
+            diagnosis = self._diagnose_failures(parent_errors)
+            prioritized_errors = self._prioritize_failures(parent_errors)
+            has_load_err = self._has_load_error(parent_errors)
+            target_methods = infer_target_methods_from_errors(prioritized_errors)
             self._progress(
                 "TracePatch round "
                 f"{round_idx}/{self.max_refine_rounds}: "
-                f"errors={len(errors)} score={current_score:.3f}"
+                f"errors={len(errors)} score={current_score:.3f} targets={target_methods}"
             )
 
             candidates: List[Dict[str, Any]] = []
             for candidate_idx in range(1, self.patch_candidates_per_round + 1):
-                patch_prompt = self._build_tracepatch_prompt(
-                    env_name=env_name,
-                    code=code,
-                    errors=prioritized_errors,
-                    diagnosis=diagnosis,
-                    rules=rules,
-                    round_idx=round_idx,
-                    candidate_idx=candidate_idx,
+                temp = min(0.65, 0.15 + 0.18 * (candidate_idx - 1))
+                use_surgical = (
+                    self.enable_surgical_ast_patch
+                    and not has_load_err
+                    and (candidate_idx % 2 == 1)
                 )
-                candidate_code = self._extract_code(self.llm.generate(patch_prompt))
+                patch_mode = "surgical_ast" if use_surgical else "full_module"
+                if use_surgical:
+                    method_prompt = METHOD_PATCH_PROMPT.format(
+                        env_name=env_name,
+                        code=parent_code,
+                        target_methods=", ".join(target_methods),
+                        errors=self._format_errors(prioritized_errors[:14]),
+                        error_summary=self._format_diagnosis(diagnosis),
+                    )
+                    stub_code = self._extract_code(
+                        self.llm.generate(method_prompt, temperature=temp)
+                    )
+                    spliced_code, splice_err = splice_methods_into_class(
+                        parent_code,
+                        stub_code,
+                        allowed_public_methods=set(target_methods)
+                        | {"parse_observation", "check_precondition", "predict_signals"},
+                    )
+                    if spliced_code and not splice_err:
+                        candidate_code = spliced_code
+                    else:
+                        patch_mode = "full_module_fallback"
+                        patch_prompt = self._build_tracepatch_prompt(
+                            env_name=env_name,
+                            code=parent_code,
+                            errors=prioritized_errors,
+                            diagnosis=diagnosis,
+                            rules=rules,
+                            round_idx=round_idx,
+                            candidate_idx=candidate_idx,
+                        )
+                        candidate_code = self._extract_code(
+                            self.llm.generate(patch_prompt, temperature=temp)
+                        )
+                else:
+                    patch_prompt = self._build_tracepatch_prompt(
+                        env_name=env_name,
+                        code=parent_code,
+                        errors=prioritized_errors,
+                        diagnosis=diagnosis,
+                        rules=rules,
+                        round_idx=round_idx,
+                        candidate_idx=candidate_idx,
+                    )
+                    candidate_code = self._extract_code(
+                        self.llm.generate(patch_prompt, temperature=temp)
+                    )
+
                 candidate_errors = self._run_formal_tests(
                     candidate_code,
                     validation_trajs,
@@ -354,9 +447,13 @@ class Inducer:
                 candidate = {
                     "round": round_idx,
                     "candidate": candidate_idx,
+                    "patch_mode": patch_mode,
                     "code": candidate_code,
                     "errors": candidate_errors,
                     "error_count": len(candidate_errors),
+                    "rollout_errors": sum(
+                        1 for e in candidate_errors if "rollout_" in str(e.get("error_type", ""))
+                    ),
                     "score": candidate_score,
                 }
                 candidates.append(candidate)
@@ -402,6 +499,15 @@ class Inducer:
                 errors = best["errors"]
                 current_score = best["score"]
                 no_improve_rounds = 0
+                pareto_archive.append(
+                    {
+                        "code": code,
+                        "errors": errors,
+                        "score": current_score,
+                        "rollout_errors": best.get("rollout_errors", 0),
+                    }
+                )
+                pareto_archive = self._prune_pareto_archive(pareto_archive)
             else:
                 no_improve_rounds += 1
                 should_continue = no_improve_rounds <= self.patch_no_improve_patience
@@ -657,6 +763,26 @@ Output ONLY the Python code, nothing else.
             attach_step_text_to_first_n_errors=3,
         )
 
+    def _prune_pareto_archive(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep up to `pareto_archive_size` non-dominated `(score, rollout_errors)` entries."""
+        non_dom: List[Dict[str, Any]] = []
+        for item in entries:
+            s_i = float(item.get("score", TRACEPATCH_LOAD_ERROR_SCORE))
+            r_i = int(item.get("rollout_errors", 0))
+            dominated = False
+            for other in entries:
+                if other is item:
+                    continue
+                s_o = float(other.get("score", TRACEPATCH_LOAD_ERROR_SCORE))
+                r_o = int(other.get("rollout_errors", 0))
+                if (s_o <= s_i and r_o <= r_i) and (s_o < s_i or r_o < r_i):
+                    dominated = True
+                    break
+            if not dominated:
+                non_dom.append(item)
+        non_dom.sort(key=lambda x: (float(x.get("score", 0.0)), int(x.get("rollout_errors", 0))))
+        return (non_dom or sorted(entries, key=lambda x: float(x.get("score", 0.0))))[: self.pareto_archive_size]
+
     def _run_formal_tests(
         self,
         code: str,
@@ -664,10 +790,10 @@ Output ONLY the Python code, nothing else.
         *,
         label: str,
     ) -> List[Dict[str, Any]]:
-        """Run the configured full replay-test suite for TracePatch."""
+        """Run single-step formal replay tests plus multi-step open-loop rollout drift checks."""
         if not trajectories:
             return []
-        return validate_model(
+        step_errors = validate_model(
             code,
             trajectories,
             max_trajectories=len(trajectories),
@@ -675,6 +801,18 @@ Output ONLY the Python code, nothing else.
             progress_label=label,
             attach_step_text_to_first_n_errors=6,
         )
+        if not self.enable_rollout_validation or self._has_load_error(step_errors):
+            return step_errors
+        model, load_err = load_model_from_code(code)
+        if load_err or model is None:
+            return step_errors
+        rollout_errors = validate_rollout_drift(
+            model,
+            trajectories[: min(15, len(trajectories))],
+            horizon=self.rollout_validation_horizon,
+            max_errors=10,
+        )
+        return step_errors + rollout_errors
 
     def _build_tracepatch_prompt(
         self,

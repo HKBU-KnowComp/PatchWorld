@@ -14,11 +14,11 @@ set -euo pipefail
 
 PROFILE="${PROFILE:-core}"
 ONLY_SERVERS="${ONLY_SERVERS:-}"
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEXTCRAFT_DIR="${TEXTCRAFT_DIR:-${REPO_ROOT}/../AgentGym/agentenv-textcraft}"
-JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xmx96g}"
-export JAVA_TOOL_OPTIONS
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xmx2g}"
 
 CONDA_ENV_ALFWORLD="${CONDA_ENV_ALFWORLD:-agentenv-alfworld}"
 CONDA_ENV_SCIWORLD="${CONDA_ENV_SCIWORLD:-agentenv-sciworld}"
@@ -55,33 +55,33 @@ start_bg() {
 }
 
 if server_selected alfworld; then
-  start_bg alfworld conda run -n "${CONDA_ENV_ALFWORLD}" alfworld --host 0.0.0.0 --port 36001
+  start_bg alfworld conda run -n "${CONDA_ENV_ALFWORLD}" alfworld --host "${BIND_HOST}" --port 36001
 fi
 if server_selected sciworld; then
-  start_bg sciworld conda run -n "${CONDA_ENV_SCIWORLD}" sciworld --host 0.0.0.0 --port 36002
+  start_bg sciworld conda run -n "${CONDA_ENV_SCIWORLD}" sciworld --host "${BIND_HOST}" --port 43113
 fi
 if server_selected babyai; then
-  start_bg babyai conda run -n "${CONDA_ENV_BABYAI}" babyai --host 0.0.0.0 --port 36003
+  start_bg babyai conda run -n "${CONDA_ENV_BABYAI}" babyai --host "${BIND_HOST}" --port 43111
 fi
 if server_selected lmrlgym; then
-  start_bg lmrlgym conda run -n "${CONDA_ENV_LMRLGYM}" lmrlgym --host 0.0.0.0 --port 36004
+  start_bg lmrlgym conda run -n "${CONDA_ENV_LMRLGYM}" lmrlgym --host "${BIND_HOST}" --port 43112
 fi
 if server_selected textcraft; then
-  start_bg textcraft bash -lc "cd \"${TEXTCRAFT_DIR}\" && conda run -n \"${CONDA_ENV_TEXTCRAFT}\" textcraft --host 0.0.0.0 --port 36005"
+  start_bg textcraft conda run --cwd "${TEXTCRAFT_DIR}" -n "${CONDA_ENV_TEXTCRAFT}" textcraft --host "${BIND_HOST}" --port 43101
 fi
 if server_selected webshop; then
-  start_bg webshop conda run -n "${CONDA_ENV_WEBSHOP}" webshop --host 0.0.0.0 --port 36006
+  start_bg webshop conda run -n "${CONDA_ENV_WEBSHOP}" webshop --host "${BIND_HOST}" --port 43114
 fi
 
 if [[ "${PROFILE}" == "full" ]]; then
-  start_bg webarena conda run -n agentenv-webarena webarena --host 0.0.0.0 --port 36007
-  start_bg weather conda run -n agentenv-tool weather --host 0.0.0.0 --port 36008
-  start_bg todo conda run -n agentenv-tool todo --host 0.0.0.0 --port 36009
-  start_bg movie conda run -n agentenv-tool movie --host 0.0.0.0 --port 36010
-  start_bg sheet conda run -n agentenv-tool sheet --host 0.0.0.0 --port 36011
-  start_bg academia conda run -n agentenv-tool academia --host 0.0.0.0 --port 36012
-  start_bg searchqa conda run -n agentenv-searchqa searchqa --host 0.0.0.0 --port 36013
-  start_bg sqlgym conda run -n agentenv-sqlgym sqlgym --host 0.0.0.0 --port 36014
+  start_bg webarena conda run -n agentenv-webarena webarena --host "${BIND_HOST}" --port 36007
+  start_bg weather conda run -n agentenv-tool weather --host "${BIND_HOST}" --port 36008
+  start_bg todo conda run -n agentenv-tool todo --host "${BIND_HOST}" --port 36009
+  start_bg movie conda run -n agentenv-tool movie --host "${BIND_HOST}" --port 36010
+  start_bg sheet conda run -n agentenv-tool sheet --host "${BIND_HOST}" --port 36011
+  start_bg academia conda run -n agentenv-tool academia --host "${BIND_HOST}" --port 36012
+  start_bg searchqa conda run -n agentenv-searchqa searchqa --host "${BIND_HOST}" --port 36013
+  start_bg sqlgym conda run -n agentenv-sqlgym sqlgym --host "${BIND_HOST}" --port 36014
 fi
 
 if [[ ${#pids[@]} -eq 0 ]]; then

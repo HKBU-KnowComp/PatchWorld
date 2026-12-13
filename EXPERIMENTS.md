@@ -1,199 +1,169 @@
 # PatchWorld Experiments Runbook
 
-This document describes how to package data and run PatchWorld experiments
-end-to-end in the standalone repo.
+End-to-end reproduction guide for **RQ1** (one-step observation & state fidelity), **RQ2** (multi-step autoregressive rollout & action discrimination), **RQ3** (shared-instance online planning), and comparative baselines across all **10 benchmark environments** (7 AgentGym + 3 BALROG).
 
-## 1) Setup
-
-```bash
-cd /path/to/patchworld
-PATCHWORLD_CONDA_ENV=patchworld bash scripts/install.sh
-conda activate patchworld
-```
-
-Venv alternative:
+## 1. Environment Setup
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 bash scripts/install.sh
+pip install -e ".[dev]"   # installs pytest and huggingface_hub
 ```
 
-This installs PatchWorld and the AgentGym client from GitHub (required; PyPI is stale):
+Verify the installation with the offline test suite (artifact-dependent tests are skipped automatically until trajectory data is downloaded):
 
 ```bash
-pip install -e .
-pip install "git+https://github.com/marcos0318/AgentGym.git#subdirectory=agentenv" --no-deps
-python -m nltk.downloader punkt
+python -m pytest -q tests test_scripts
 ```
 
-Set API key for induction/evaluation:
+Configure LLM credentials for synthesis and online planning:
 
 ```bash
-export PATCHWORLD_LLM_API_KEY=...
-# or use DEEPINFRA_API_KEY
+export PATCHWORLD_LLM_API_KEY="<your-api-key>"
+export PATCHWORLD_LLM_BASE_URL="<your-openai-compatible-base-url>" # optional
+export PATCHWORLD_LLM_CACHE=1
 ```
 
-## 2) Get the Data
+## 2. Data Splits & Strict Four-Way Isolation
 
-### Download from Hugging Face (recommended)
-
-Trajectory splits are hosted on Hugging Face, not GitHub:
-
-- [HKBU-KnowComp/patchworld-trajectories](https://huggingface.co/datasets/HKBU-KnowComp/patchworld-trajectories)
+Download the trajectory splits from Hugging Face:
 
 ```bash
-pip install -U huggingface_hub
 bash scripts/download_data.sh
 ```
 
-This writes to `artifacts/patchworld/data_release/`.
+PatchWorld enforces strict four-way instance-disjoint splits per environment:
+- `train`: offline trajectories for contrastive mining and initial synthesis.
+- `val_repair`: replay trajectories used solely inside the CEGIS repair loop.
+- `val_select`: independent validation split used for model selection and belief-residual gating.
+- `locked_test` (`test`): held-out split evaluated once for final reporting.
 
-### Package locally (maintainers only)
+### Environments (10 Total)
 
-If you already have split JSONLs locally, package them for upload (set `SOURCE_ROOT`):
+- **AgentGym (7):** `alfworld`, `babyai`, `maze` (272-task deduplicated Frozen Maze), `sciworld`, `textcraft`, `webshop`, `wordle`
+- **BALROG (3):** `babaisai`, `balrog_babyai`, `crafter`
 
-```bash
-SOURCE_ROOT=/path/to/split_jsonls bash scripts/package_data.sh
-```
+## 3. RQ1 & RQ2: World-Model Induction and Offline Evaluation
 
-Upload to Hugging Face (requires a write token):
+### Single-Environment Pilot
 
-```bash
-export HF_TOKEN=...   # token with write access
-bash scripts/upload_data.sh
-```
-
-Overrides for packaging:
+Run induction + repair + evaluation for all three variants (`Simple`, `Text-Res`, `Belief-Exec`) on one environment:
 
 ```bash
-SOURCE_ROOT=/path/to/resplit_train_val_test_seed42 \
-OUTPUT_DIR=artifacts/patchworld/data_release \
-ENVS=alfworld,babyai,maze,sciworld,textcraft,webshop,wordle \
-bash scripts/package_data.sh
+bash scripts/pilot_rq12.sh maze
 ```
 
-Packaging output:
-- `artifacts/patchworld/data_release/<env>/<env>_traj_{train,val,test}.jsonl`
-- `artifacts/patchworld/data_release/manifest.json`
-- `artifacts/patchworld/data_release_<timestamp>.tar.gz` (local archive only; not uploaded)
-
-## 3) Run RQ1 (One-step Fidelity)
+### Full CLI Invocation
 
 ```bash
-bash scripts/run_rq1.sh
+patchworld-benchmark \
+  --env alfworld \
+  --train_glob "artifacts/patchworld/splits_v2/alfworld/train.jsonl" \
+  --val_repair_glob "artifacts/patchworld/splits_v2/alfworld/val_repair.jsonl" \
+  --val_select_glob "artifacts/patchworld/splits_v2/alfworld/val_select.jsonl" \
+  --eval_glob "artifacts/patchworld/splits_v2/alfworld/test.jsonl" \
+  --model deepseek-ai/DeepSeek-V4-Flash-0731 \
+  --use_residual_memory \
+  --use_belief_residual \
+  --run_rollout \
+  --output_dir artifacts/patchworld/runs/alfworld_rq12
 ```
 
-Common overrides:
+Each run emits:
+- The induced Python world model (`<env>_patchworld_*.py`)
+- The belief-residual sidecar (`<env>_patchworld_*.belief_sidecar.json`)
+- A JSON benchmark report with L1 Token F1, L2 State Match, multi-step Rollout F1, and Action Top-1 / AUC metrics.
+
+### Multi-Environment Sweep
+
+`scripts/run_v3_sweep.sh` takes an explicit stage argument (e.g., `preflight`, `rq12`, `rq3`, `baselines`) and a shared `RUN_ID`:
 
 ```bash
-ENVS=maze,wordle \
-DATA_ROOT=artifacts/patchworld/data_release \
-OUT_DIR=artifacts/patchworld/results/rq1 \
-bash scripts/run_rq1.sh --model Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo
+RUN_ID=my-run-01 bash scripts/run_v3_sweep.sh preflight
+RUN_ID=my-run-01 bash scripts/run_v3_sweep.sh rq12
 ```
 
-Results:
-- JSON reports in `artifacts/patchworld/results/rq1/`
-- generated models in `artifacts/patchworld/results/rq1/generated_models/`
+Note: `scripts/run_v3_sweep.sh` expects the 4-way AgentGym splits under `artifacts/patchworld/splits_v2/<env>/` (with `task_manifest.json`) and the 3 BALROG splits under `artifacts/balrog/data_release/<env>/`.
 
-## 4) Run RQ2 (Rollout Robustness)
+To build a deterministic nested offline cohort for paired comparisons (e.g., against `LLM-Direct`):
 
 ```bash
-bash scripts/run_rq2.sh
+python scripts/build_offline_cohort.py --help
 ```
 
-Common overrides:
+## 4. RQ3: Shared-Instance Online Planning
 
-```bash
-ROLLOUT_HORIZON=15 \
-ROLLOUT_STEPS=1,2,3,5,8,10,15 \
-bash scripts/run_rq2.sh
-```
+### 4.1 AgentGym Servers (7 Environments)
 
-Results:
-- JSON reports in `artifacts/patchworld/results/rq2/` with `rq2_rollout` blocks.
-
-## 5) Run RQ3 (Live Planning)
-
-### 5.1 Install AgentGym server envs
-
-PatchWorld + the AgentGym client are installed in section 1). RQ3 also needs
-**one conda env per AgentGym server**:
+Install per-server conda environments (one conda env per AgentGym server):
 
 ```bash
 git clone --recursive https://github.com/marcos0318/AgentGym ../AgentGym
 bash scripts/install_agentgym_envs.sh
-```
-
-Maze/wordle only:
-
-```bash
-ONLY_ENVS=lmrlgym bash scripts/install_agentgym_envs.sh
-```
-
-Custom server env names:
-
-```bash
-CONDA_ENV_LMRLGYM=pw-test-lmrlgym ONLY_ENVS=lmrlgym bash scripts/install_agentgym_envs.sh
-ONLY_SERVERS=lmrlgym CONDA_ENV_LMRLGYM=pw-test-lmrlgym bash scripts/start_agentgym_servers.sh
-```
-
-### 5.2 Start environment servers
-
-```bash
 bash scripts/start_agentgym_servers.sh
 ```
 
-### 5.3 Run RQ3
+Default server ports:
+- `36001`: `alfworld`
+- `43113`: `sciworld`
+- `43111`: `babyai`
+- `43112`: `lmrlgym` (`wordle`)
+- `43101`: `textcraft`
+- `43114`: `webshop`
+- `43115`: Frozen Maze 272 (launch via `python scripts/setup_frozen_maze_272.py --ensure_server_only` after placing the frozen task pool JSON; override paths with `AGENTGYM_LMRLGYM_PKG`, `MAZE_TASK_FILE`, and `PATCHWORLD_LMRL_PYTHON`)
 
-RQ3 uses the latest per-env induced models from RQ1 output by default:
-
-```bash
-bash scripts/run_rq3.sh
-```
-
-Overrides:
-
-```bash
-RQ1_DIR=artifacts/patchworld/results/rq1 \
-OUT_DIR=artifacts/patchworld/results/rq3 \
-NUM_TASKS=200 \
-MAX_STEPS=30 \
-bash scripts/run_rq3.sh --react_baseline
-```
-
-Stop servers when done:
+Stop all servers when finished:
 
 ```bash
 bash scripts/stop_agentgym_servers.sh
 ```
 
-## 6) Single-command CLIs (without wrappers)
+### 4.2 Running Online Evaluation
 
-Package data:
-
-```bash
-patchworld-package-data --source_root /path/to/splits --output_dir artifacts/patchworld/data_release --archive
-```
-
-Run benchmark (RQ1/RQ2 core):
+Run a quick 2-task Frozen Maze development pilot (`val_select` task IDs `54,55`):
 
 ```bash
-patchworld-benchmark \
-  --env maze \
-  --train_glob artifacts/patchworld/data_release/maze/maze_traj_train.jsonl \
-  --eval_glob artifacts/patchworld/data_release/maze/maze_traj_test.jsonl \
-  --output_dir artifacts/patchworld/results/custom \
-  --run_rollout
+python scripts/pilot_rq3.py \
+  --tasks 54,55 \
+  --model-path examples/generated_world_models/maze_world_model.py \
+  --allow-missing-sidecar
 ```
 
-Run RQ3 on a specific model:
+Run full shared-instance RQ3 evaluation (`patchworld-rq3`) comparing `PatchWorld`, `ReAct`, and `Pure-WM` at lookahead horizon `H=3` (or `H=1` via `--h1_control`):
 
 ```bash
 patchworld-rq3 \
-  --env maze \
-  --model_path artifacts/patchworld/results/rq1/generated_models/maze_patchworld_YYYYMMDD_HHMMSS.py \
-  --num_tasks 200 \
-  --max_steps 30
+  --env alfworld \
+  --model_path examples/generated_world_models/alfworld_world_model.py \
+  --task_manifest artifacts/patchworld/splits_v2/alfworld/task_manifest.json \
+  --planning_horizon 3 \
+  --react_baseline \
+  --pure_wm_control \
+  --llm_model deepseek-ai/DeepSeek-V4-Flash-0731
 ```
+
+For BALROG environments (`babaisai`, `balrog_babyai`, `crafter`), install BALROG along with the `balrog_env_client` adapter (see `patchworld/balrog_client.py`) and pass the corresponding `task_manifest.json` to `patchworld-rq3`.
+
+## 5. Comparative Baselines
+
+Use `patchworld-external-baselines` to run standardized offline and online comparisons for `LLM-Direct`, `POMDP-Coder`, `GGP-CWM`, `WorldCoder`, and `PoE-World` on the same splits and metrics:
+
+```bash
+patchworld-external-baselines --help
+```
+
+To verify that any external seven-method world-model program integrates cleanly with the shared RQ3 planner offline (no live server needed):
+
+```bash
+python -m patchworld.baselines.harness.rq3_reuse_check \
+  --env maze \
+  --model_path examples/generated_world_models/maze_world_model.py
+```
+
+## 6. Inspecting Example Induced World Models
+
+Ready-to-inspect symbolic world models induced across all 10 benchmark environments are included under `examples/generated_world_models/`:
+
+- AgentGym: `alfworld_world_model.py`, `babyai_world_model.py`, `maze_world_model.py`, `sciworld_world_model.py`, `textcraft_world_model.py`, `webshop_world_model.py`, `wordle_world_model.py`
+- BALROG: `babaisai_world_model.py`, `balrog_babyai_world_model.py`, `crafter_world_model.py`

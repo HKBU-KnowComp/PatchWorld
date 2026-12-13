@@ -24,16 +24,22 @@ def _count_jsonl(path: Path) -> Dict[str, int]:
     trajectories = 0
     transitions = 0
     with path.open("r", encoding="utf-8") as f:
-        for raw in f:
+        for lineno, raw in enumerate(f, start=1):
             line = raw.strip()
             if not line:
                 continue
-            trajectories += 1
             try:
                 obj = json.loads(line)
-                transitions += len(obj.get("transitions", []))
-            except Exception:
-                pass
+            except json.JSONDecodeError as exc:
+                raise SystemExit(
+                    f"malformed JSONL in {path}:{lineno}: {exc.msg}"
+                ) from exc
+            if not isinstance(obj, dict):
+                raise SystemExit(
+                    f"expected JSON object in {path}:{lineno}, got {type(obj).__name__}"
+                )
+            trajectories += 1
+            transitions += len(obj.get("transitions", []))
     return {"trajectories": trajectories, "transitions": transitions}
 
 
@@ -75,7 +81,7 @@ def main() -> None:
     manifest: Dict[str, object] = {
         "timestamp": datetime.now().isoformat(),
         "source_root": source_root.name,
-        "output_dir": str(out_dir),
+        "output_dir": out_dir.name,
         "envs": envs,
         "files": [],
     }

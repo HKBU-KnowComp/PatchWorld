@@ -55,15 +55,24 @@ def _load_trajectories_from_file(jsonl_path: Path) -> List[Trajectory]:
                 for t in transitions_data
             ]
             if not meta:
-                # Fallback to minimal metadata when older formats are used.
+                # Fallback for formats that carry the fields at the top level
+                # (e.g. the frozen-maze splits, which have no "metadata" key).
+                # Reading them here keeps split labels, task ids and item ids
+                # intact; defaulting to split="train" silently mislabelled
+                # locked-test maze trajectories and made transition ids
+                # file-order dependent.
                 meta = {
-                    "env": data.get("environment", ""),
-                    "item_id": "",
-                    "task_idx": -1,
-                    "rollout_index": 0,
-                    "split": "train",
-                    "success": False,
-                    "total_reward": sum(t.reward for t in transitions),
+                    "env": data.get("env", data.get("environment", "")),
+                    "item_id": str(
+                        data.get("item_id", data.get("trajectory_id", data.get("task_id", "")))
+                    ),
+                    "task_idx": int(data.get("task_idx", -1)),
+                    "rollout_index": int(data.get("rollout_index", 0)),
+                    "split": str(data.get("split", "train")),
+                    "success": bool(data.get("success", False)),
+                    "total_reward": float(
+                        data.get("total_reward", sum(t.reward for t in transitions))
+                    ),
                 }
 
             trajectories.append(

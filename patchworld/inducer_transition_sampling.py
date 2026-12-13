@@ -274,3 +274,87 @@ def _babyai_state_bucket(text: str) -> str:
     if not tags:
         tags.append(_outcome_type(text))
     return "+".join(tags[:3])
+
+
+# ---------------------------------------------------------------------------
+# Multi-step causal window selection (PatchWorld v2 long-horizon induction)
+# ---------------------------------------------------------------------------
+
+def select_causal_windows(
+    trajectories: List[Trajectory],
+    *,
+    window_len: int = 4,
+    max_windows: int = 8,
+) -> List[List[Transition]]:
+    """Mine multi-step contiguous trajectory windows showing causal progressions.
+
+    Prioritizes windows where:
+      1. Distinct action families execute sequentially (e.g. open -> take -> clean -> put,
+         collect -> craft -> mine, push word -> form rule -> win),
+      2. Non-zero reward or terminal transition occurs at the end of the chain, or
+      3. An action initially fails (precondition unmet) and later succeeds after state setup.
+    """
+    if window_len < 2 or max_windows <= 0:
+        return []
+
+    scored_windows: List[Tuple[float, str, List[Transition]]] = []
+    seen_sigs: Dict[str, int] = {}
+
+    for traj in trajectories:
+        steps = traj.transitions
+        n = len(steps)
+        if n < 2:
+            continue
+        w = min(window_len, n)
+        for start in range(0, n - w + 1):
+            chunk = steps[start : start + w]
+            act_types = [_action_type(s.action) for s in chunk]
+            out_types = [_outcome_type(s.next_observation) for s in chunk]
+            sig = " -> ".join(act_types)
+            distinct_acts = len(set(act_types))
+            distinct_outs = len(set(out_types))
+            has_reward = any(abs(float(s.reward or 0.0)) > 1e-6 for s in chunk)
+            has_done = any(bool(s.done) for s in chunk)
+            has_contrast = ("FAIL" in out_types) and any(o != "FAIL" for o in out_types)
+
+            score = (
+                1.2 * distinct_acts
+                + 0.8 * distinct_outs
+                + (2.5 if has_reward else 0.0)
+                + (1.5 if has_done else 0.0)
+                + (2.0 if has_contrast else 0.0)
+            )
+            scored_windows.append((score, sig, chunk))
+
+    scored_windows.sort(key=lambda item: item[0], reverse=True)
+    chosen: List[List[Transition]] = []
+    for _, sig, chunk in scored_windows:
+        if len(chosen) >= max_windows:
+            break
+        if seen_sigs.get(sig, 0) >= 2:
+            continue
+        seen_sigs[sig] = seen_sigs.get(sig, 0) + 1
+        chosen.append(chunk)
+    return chosen
+
+
+def format_causal_windows(windows: List[List[Transition]], *, max_obs_chars: int = 320) -> str:
+    """Format multi-step causal windows into compact prompt text."""
+    if not windows:
+        return "(no multi-step windows available)"
+    blocks: List[str] = []
+    for w_idx, chunk in enumerate(windows, start=1):
+        lines = [f"### Causal Chain {w_idx} ({len(chunk)} steps)"]
+        init_obs = (chunk[0].observation or "").strip()
+        if len(init_obs) > max_obs_chars:
+            init_obs = init_obs[:max_obs_chars] + " ..."
+        lines.append(f"  t=0 OBS: {init_obs!r}")
+        for t_idx, step in enumerate(chunk, start=1):
+            nxt = (step.next_observation or "").strip()
+            if len(nxt) > max_obs_chars:
+                nxt = nxt[:max_obs_chars] + " ..."
+            lines.append(
+                f"  t={t_idx} ACT={step.action!r} (reward={step.reward}, done={step.done}) -> OBS_{t_idx}: {nxt!r}"
+            )
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)

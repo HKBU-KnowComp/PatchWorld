@@ -31,10 +31,15 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Induce a PatchWorld model from train trajectories.")
     parser.add_argument("--env", required=True, help="Environment name, e.g. maze, webshop, sciworld.")
     parser.add_argument("--train_glob", required=True, help="Glob pattern for train JSONL trajectories.")
+    parser.add_argument(
+        "--val_repair_glob",
+        default=None,
+        help="Optional glob pattern for CEGIS repair validation JSONL trajectories.",
+    )
     parser.add_argument("--output_model", required=True, help="Output path for generated Python model file.")
     parser.add_argument(
         "--model",
-        default="Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo",
+        default="deepseek-ai/DeepSeek-V4-Flash-0731",
         help="OpenAI-compatible model identifier used for induction.",
     )
     parser.add_argument("--max_refine_rounds", type=int, default=15)
@@ -46,6 +51,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--patch_no_improve_patience", type=int, default=2)
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="LLM sampling seed for induction (also separates LLM-cache entries).",
+    )
+    parser.add_argument(
         "--stats_json",
         default=None,
         help="Optional JSON path to write induction metadata and model usage stats.",
@@ -56,10 +67,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     train_trajs = _load_trajectories_from_glob(args.train_glob)
+    val_repair_trajs = _load_trajectories_from_glob(args.val_repair_glob) if args.val_repair_glob else None
     print(f"[patchworld-induce] loaded {len(train_trajs)} train trajectories")
+    if val_repair_trajs is not None:
+        print(f"[patchworld-induce] loaded {len(val_repair_trajs)} val_repair trajectories")
     print(f"[patchworld-induce] train stats: {json.dumps(get_stats(train_trajs), indent=2)}")
 
-    llm = LLMClient(model=args.model)
+    llm = LLMClient(model=args.model, seed=args.seed)
     inducer = Inducer(
         llm=llm,
         max_refine_rounds=args.max_refine_rounds,
@@ -74,7 +88,7 @@ def main() -> None:
         induction_track="simple_state",
     )
 
-    code = inducer.induce(args.env, train_trajs)
+    code = inducer.induce(args.env, train_trajs, validation_trajectories=val_repair_trajs)
     out_path = Path(args.output_model)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(code, encoding="utf-8")
